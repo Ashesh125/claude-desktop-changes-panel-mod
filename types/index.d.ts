@@ -188,6 +188,8 @@ declare module 'claude-code' {
       logForm: Shaped<LogForm>
       expanded: Shaped<string | null>
       onlyMine: Shaped<boolean>
+      boardTab: Shaped<'board' | 'done'>
+      pageAt: Shaped<Record<string, number>>
       repos: Shaped<string[]>
       minute: Shaped<number>
       opStatus: Shaped<OpStatus>

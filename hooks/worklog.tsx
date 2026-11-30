@@ -24,6 +24,13 @@ const page = atom({ plugin: 'changes-panel', key: 'page' } as const, { name: 'pr
 const logForm = atom({ plugin: 'changes-panel', key: 'logForm' } as const, null, { shape: 'log-form-1' })
 const expanded = atom({ plugin: 'changes-panel', key: 'expanded' } as const, null, { shape: 'expanded-1' })
 const onlyMine = atom({ plugin: 'changes-panel', key: 'onlyMine' } as const, false, { shape: 'only-mine-1' })
+// A board shows its open lanes, or its closed work on a tab of its own.
+const boardTab = atom({ plugin: 'changes-panel', key: 'boardTab' } as const, 'board', { shape: 'board-tab-1' })
+// The page each paginated list is on, by list.
+const pageAt = atom({ plugin: 'changes-panel', key: 'pageAt' } as const, {}, { shape: 'page-at-1' })
+const PROJECTS_PER_PAGE = 6
+const CARDS_PER_LANE = 5
+const DONE_PER_PAGE = 10
 // Git repositories beside the current project, for linking folders.
 const repos = atom({ plugin: 'changes-panel', key: 'repos' } as const, [], { shape: 'repos-1' })
 // Bumped each minute while a timer runs, so its elapsed time redraws.
@@ -391,7 +398,7 @@ export async function startSession(
   source = 'OpenProject',
 ) {
   const prompt = task
-    ? `${task}\n\nThis is tracked on the board in the ${source} pane, and its timer is running.`
+    ? `${task}\n\nThis is tracked on the board in the ${source} pane.`
     : `I opened this project from the ${source} pane. Say hello in one line, then wait for my instructions.`
   const background =
     `The user started this session from the ${source} pane of their changes-panel mod, which shows their ` +
@@ -429,15 +436,6 @@ async function refreshRunning($: EngineInterface) {
     ? `#${key.slice(3)} ${data.items.find(i => keyOf(i) === key)?.subject ?? ''}`.trim()
     : (log.local.find(t => localKey(t) === key)?.title ?? 'Task')
   await update($, running, () => ({ label, startedAt }))
-}
-
-// One timer at a time: starting one stops any other, keeping its time for logging.
-async function startTimer($: EngineInterface, key: string) {
-  const now = await $.clock.now()
-  const log = await read($, worklog)
-  for (const other of Object.keys(log.timers)) if (other !== key) await stopTimer($, other)
-  await save($, l => ({ ...l, timers: { ...l.timers, [key]: l.timers[key] ?? now } }))
-  await refreshRunning($)
 }
 
 // Stopping opens the card's time form with the timer's minutes in it.
@@ -684,6 +682,8 @@ export const registerWorklog = (on: On) => {
     const form = await read($, logForm)
     const open = await read($, expanded)
     const mineOnly = await read($, onlyMine)
+    const tab = await read($, boardTab)
+    const pages = await read($, pageAt)
     const folders = await read($, repos)
     const sync = await read($, opStatus)
     await read($, minute)
@@ -718,6 +718,38 @@ export const registerWorklog = (on: On) => {
       await update($, page, () => next)
       await update($, logForm, () => null)
       await update($, expanded, () => null)
+      await update($, boardTab, () => 'board')
+      await update($, pageAt, () => ({}))
+    }
+
+    // One page of a list, and the controls that move between its pages.
+    const paginate = <T,>(id: string, list: T[], size: number) => {
+      const count = Math.max(1, Math.ceil(list.length / size))
+      const at = Math.min(Math.max(pages[id] ?? 0, 0), count - 1)
+      const turn = (to: number) => () => update($, pageAt, p => ({ ...p, [id]: to }))
+      const controls =
+        count > 1 ? (
+          <Box key={`pager:${id}`} flexDirection="row" alignItems="center" gap={1}>
+            {at > 0 ? (
+              <Button key={`prev:${id}`} plain onPress={turn(at - 1)}>
+                ◀ Prev
+              </Button>
+            ) : (
+              <Text dimColor>◀ Prev</Text>
+            )}
+            <Text dimColor tabular size="caption">
+              {`${at * size + 1}–${Math.min((at + 1) * size, list.length)} of ${list.length}`}
+            </Text>
+            {at < count - 1 ? (
+              <Button key={`next:${id}`} plain onPress={turn(at + 1)}>
+                Next ▶
+              </Button>
+            ) : (
+              <Text dimColor>Next ▶</Text>
+            )}
+          </Box>
+        ) : null
+      return { shown: list.slice(at * size, (at + 1) * size), controls }
     }
 
     // ---- Top bar: where you are, your time, sync and the running timer
@@ -775,7 +807,8 @@ export const registerWorklog = (on: On) => {
 
     // ---- Projects page: a card per OpenProject project you are a member of
     if (!project) {
-      const cards = data.projects.map(p => {
+      const projectPage = paginate('projects', data.projects, PROJECTS_PER_PAGE)
+      const cards = projectPage.shown.map(p => {
         const items = data.items.filter(i => i.projectId === p.id)
         const local = log.local.filter(t => t.projectId === p.id)
         const counts = LANES.map(
@@ -850,8 +883,11 @@ export const registerWorklog = (on: On) => {
               </Text>
             </Box>
           ) : (
-            <Box flexDirection="row" gap={1} flexWrap="wrap">
-              {cards}
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" gap={1} flexWrap="wrap">
+                {cards}
+              </Box>
+              {projectPage.controls}
             </Box>
           )}
         </Box>
@@ -909,17 +945,6 @@ export const registerWorklog = (on: On) => {
         </Box>
       )
 
-    const timerButton = (key: string) =>
-      log.timers[key] !== undefined ? (
-        <Button key={`stop:${key}`} variant="primary" onPress={() => stopTimer($, key)}>
-          {`■ ${formatMinutes(elapsed(key))}`}
-        </Button>
-      ) : (
-        <Button key={`start:${key}`} onPress={() => startTimer($, key)}>
-          ▶ Timer
-        </Button>
-      )
-
     const laneIndex = (lane: Lane) => LANES.findIndex(l => l.id === lane)
 
     const itemCard = (item: WorkItem) => {
@@ -962,7 +987,6 @@ export const registerWorklog = (on: On) => {
               </Button>
             )}
             <Box flexGrow={1} />
-            {timerButton(key)}
             <Button key={`log:${key}`} onPress={() => openLog($, key, folder)}>
               Log time
             </Button>
@@ -985,11 +1009,7 @@ export const registerWorklog = (on: On) => {
                   <Button
                     key={`claude:${key}`}
                     plain
-                    onPress={async () => {
-                      if (await startSession($, folder, `#${item.id} ${item.subject}`, `Work package #${item.id}: ${item.subject}\n${item.url}`)) {
-                        await startTimer($, key)
-                      }
-                    }}
+                    onPress={() => startSession($, folder, `#${item.id} ${item.subject}`, `Work package #${item.id}: ${item.subject}\n${item.url}`)}
                   >
                     Start in Claude Code
                   </Button>
@@ -1027,7 +1047,6 @@ export const registerWorklog = (on: On) => {
               </Button>
             )}
             <Box flexGrow={1} />
-            {timerButton(key)}
             <Button key={`log:${key}`} onPress={() => openLog($, key, folder)}>
               Log time
             </Button>
@@ -1045,35 +1064,70 @@ export const registerWorklog = (on: On) => {
       )
     }
 
-    const columns = LANES.map(lane => {
-      const inLane = items.filter(i => laneOfItem(i) === lane.id)
-      const own = local.filter(t => t.lane === lane.id)
+    const columns = LANES.filter(lane => lane.id !== 'done').map(lane => {
+      const cards = [
+        ...items.filter(i => laneOfItem(i) === lane.id).map(itemCard),
+        ...local.filter(t => t.lane === lane.id).map(localCard),
+      ]
+      const lanePage = paginate(`lane:${project.id}:${lane.id}`, cards, CARDS_PER_LANE)
       return (
         <Box key={`lane:${lane.id}`} flexDirection="column" gap={1} minWidth={28} flexGrow={1}>
           <Box flexDirection="row" alignItems="center" gap={1}>
             {Svg ? <Svg source={laneDotSvg(lane.color)} alt="" /> : <Text color={lane.color}>●</Text>}
             <Text bold>{lane.title}</Text>
             <Text dimColor tabular>
-              {inLane.length + own.length}
+              {cards.length}
             </Text>
           </Box>
-          {inLane.map(itemCard)}
-          {own.map(localCard)}
-          {inLane.length + own.length === 0 && (
+          {lanePage.shown}
+          {cards.length === 0 && (
             <Box borderStyle="round" borderDimColor paddingX={1}>
               <Text dimColor size="caption">
-                {lane.id === 'done' ? 'Nothing closed in the last two weeks.' : 'Nothing here.'}
+                Nothing here.
               </Text>
             </Box>
           )}
+          {lanePage.controls}
         </Box>
       )
     })
+
+    const doneCards = [
+      ...items.filter(i => laneOfItem(i) === 'done').map(itemCard),
+      ...local.filter(t => t.lane === 'done').map(localCard),
+    ]
+    const donePage = paginate(`done:${project.id}`, doneCards, DONE_PER_PAGE)
+    const doneList = (
+      <Box flexDirection="column" gap={1}>
+        <Text dimColor size="caption">
+          Closed in the last two weeks.
+        </Text>
+        {doneCards.length === 0 ? (
+          <Box borderStyle="round" borderDimColor paddingX={1}>
+            <Text dimColor size="caption">
+              Nothing closed in the last two weeks.
+            </Text>
+          </Box>
+        ) : (
+          <Box flexDirection="column" gap={1}>
+            {donePage.shown}
+          </Box>
+        )}
+        {donePage.controls}
+      </Box>
+    )
 
     return (
       <Box flexDirection="column" gap={1}>
         {topBar}
         <Box flexDirection="row" alignItems="center" gap={1} flexWrap="wrap">
+          <Button key="tab-board" variant={tab === 'board' ? 'primary' : 'secondary'} onPress={() => update($, boardTab, () => 'board')}>
+            Board
+          </Button>
+          <Button key="tab-done" variant={tab === 'done' ? 'primary' : 'secondary'} onPress={() => update($, boardTab, () => 'done')}>
+            {`Done ${doneCards.length}`}
+          </Button>
+          <Text dimColor>·</Text>
           <Button key="filter-all" variant={mineOnly ? 'secondary' : 'primary'} onPress={() => update($, onlyMine, () => false)}>
             All
           </Button>
@@ -1087,9 +1141,13 @@ export const registerWorklog = (on: On) => {
             </Button>
           )}
         </Box>
-        <Box flexDirection="row" gap={2} flexWrap="wrap" alignItems="flex-start">
-          {columns}
-        </Box>
+        {tab === 'done' ? (
+          doneList
+        ) : (
+          <Box flexDirection="row" gap={2} flexWrap="wrap" alignItems="flex-start">
+            {columns}
+          </Box>
+        )}
         <Input
           key={`new:${project.id}`}
           placeholder={`Add a task of your own to ${project.title}`}

@@ -156,7 +156,15 @@ test('projects, the board, moving a card and booking time', async ($, on) => {
   expect(gitIn.at(-1)).toBe('/home/me/laravel/iatipublisher')
   expect((await ui.find({ key: 'right:wp:411' }))?.text).toBe('Doing ▶')
   expect((await ui.find({ key: 'left:wp:500' }))?.text).toBe('◀ To do')
+  // Closed work is not on the board: it has a tab of its own.
+  expect(await ui.find({ key: 'left:wp:399' })).toBeUndefined()
+  expect((await ui.find({ key: 'tab-done' }))?.text).toBe('Done 1')
+  await ui.press({ key: 'tab-done' })
   expect((await ui.find({ key: 'left:wp:399' }))?.text).toBe('◀ Review')
+  expect(await ui.find({ key: 'right:wp:411' })).toBeUndefined()
+  await ui.press({ key: 'tab-board' })
+  // Cards carry no timer.
+  expect(await ui.find({ key: 'start:wp:411' })).toBeUndefined()
   await ui.press({ key: 'filter-mine' })
   expect(await ui.find({ key: 'left:wp:500' })).toBeUndefined()
   await ui.press({ key: 'filter-all' })
@@ -168,12 +176,9 @@ test('projects, the board, moving a card and booking time', async ($, on) => {
   expect(patch?.body).toEqual({ lockVersion: 1, _links: { status: { href: '/api/v3/statuses/7' } } })
   expect((await ui.find({ key: 'left:wp:411' }))?.text).toBe('◀ To do')
 
-  // Time it for 25 minutes, stop, and book it: Support, on #411, today.
-  await ui.press({ key: 'start:wp:411' })
-  now += 25 * 60_000
-  await ui.press({ key: 'stop:wp:411' })
-  expect((await ui.find({ type: 'Text', text: /From your timer/ }))?.text).toContain('From your timer, started at')
-  await ui.press({ key: 'book:wp:411' })
+  // Book 25 minutes on it: Support, on #411, today.
+  await ui.press({ key: 'log:wp:411' })
+  await ui.input({ key: 'time:wp:411', text: '25m', kind: 'submit' })
   const booking = sent.find(s => s.method === 'POST' && s.path === '/api/v3/time_entries')
   expect(booking?.body).toMatchObject({
     hours: 'PT0H25M',
