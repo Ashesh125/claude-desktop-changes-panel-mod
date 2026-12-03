@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { formatMinutes, isoDuration, isoMinutes, laneOf, matchFolder, parseDuration } from './worklog'
+import { dayLabel, daysAgo, formatHours, formatMinutes, isDate, isoDuration, isoMinutes, laneOf, matchFolder, parseDuration, parseHours, shiftDate } from './worklog'
 
 const PROJECTS = {
   plugin: 'changes-panel',
@@ -26,6 +26,21 @@ test('times, columns and folders read the way people expect', () => {
   expect(parseDuration('1:30')).toBe(90)
   expect(parseDuration('45')).toBe(45)
   expect(parseDuration('soon')).toBeNull()
+  expect(parseHours('1.5')).toBe(90)
+  expect(parseHours('2')).toBe(120)
+  expect(parseHours('1h 20m')).toBe(80)
+  expect(parseHours('')).toBeNull()
+  expect(formatHours(90)).toBe('1.5')
+  expect(parseHours(formatHours(25))).toBe(25)
+  expect(isDate('2026-11-23')).toBe(true)
+  expect(isDate('2026-02-30')).toBe(false)
+  expect(isDate('23/11/2026')).toBe(false)
+  expect(shiftDate('2026-12-01', -1)).toBe('2026-11-30')
+  expect(shiftDate('2026-12-31', 1)).toBe('2027-01-01')
+  expect(dayLabel('2026-12-03')).toBe('Thu 3 Dec')
+  expect(daysAgo('2026-12-03', '2026-12-03')).toBe('Today')
+  expect(daysAgo('2026-12-02', '2026-12-03')).toBe('Yesterday')
+  expect(daysAgo('2026-11-30', '2026-12-03')).toBe('3 days ago')
   expect(formatMinutes(80)).toBe('1h 20m')
   expect(isoMinutes('PT1H15M')).toBe(75)
   expect(isoDuration(25)).toBe('PT0H25M')
@@ -176,13 +191,33 @@ test('projects, the board, moving a card and booking time', async ($, on) => {
   expect(patch?.body).toEqual({ lockVersion: 1, _links: { status: { href: '/api/v3/statuses/7' } } })
   expect((await ui.find({ key: 'left:wp:411' }))?.text).toBe('◀ To do')
 
-  // Book 25 minutes on it: Support, on #411, today.
+  // Book 25 minutes on it: Support, on #411, today, with a comment.
   await ui.press({ key: 'log:wp:411' })
+  // The day starts on today; + stops there, and − steps back a day.
+  expect(await ui.find({ type: 'Text', text: 'Mon 23 Nov' })).toBeDefined()
+  expect(await ui.find({ key: 'date-next:wp:411' })).toBeUndefined()
+  await ui.press({ key: 'date-prev:wp:411' })
+  expect(await ui.find({ type: 'Text', text: 'Yesterday' })).toBeDefined()
+  await ui.press({ key: 'date-next:wp:411' })
+  expect(await ui.find({ type: 'Text', text: 'Today' })).toBeDefined()
+  // Activity is a dropdown; Support is picked for a support project.
+  await ui.select({ key: 'activity:wp:411', value: '3' })
+  await ui.select({ key: 'activity:wp:411', value: '5' })
+  // Minimized, the form is one line that can still book; expanded again, all fields are back.
+  await ui.press({ key: 'form-size:wp:411' })
+  expect(await ui.find({ key: 'comment:wp:411' })).toBeUndefined()
+  await ui.press({ key: 'form-size:wp:411' })
+  // Hours only keeps its text; the Comment field's own button books.
   await ui.input({ key: 'time:wp:411', text: '25m', kind: 'submit' })
+  expect(sent.some(s => s.method === 'POST' && s.path === '/api/v3/time_entries')).toBe(false)
+  expect(await ui.find({ key: 'book:wp:411' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Books 25m · today · Support on #411' })).toBeDefined()
+  await ui.input({ key: 'comment:wp:411', text: 'Checked the export', kind: 'submit' })
   const booking = sent.find(s => s.method === 'POST' && s.path === '/api/v3/time_entries')
   expect(booking?.body).toMatchObject({
     hours: 'PT0H25M',
     spentOn: '2026-11-23',
+    comment: { raw: 'Checked the export' },
     _links: {
       workPackage: { href: '/api/v3/work_packages/411' },
       activity: { href: '/api/v3/time_entries/activities/5' },

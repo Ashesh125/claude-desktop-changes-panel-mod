@@ -95,6 +95,44 @@ export const isoMinutes = (iso: string | null) => {
   if (!found) return 0
   return Math.round(Number(found[1] ?? 0) * 24 * 60 + Number(found[2] ?? 0) * 60 + Number(found[3] ?? 0))
 }
+// The Hours field: a bare number is hours ("1.5", "2"); "1h 20m", "90m" and
+// "1:30" read as parseDuration reads them.
+export const parseHours = (text: string): number | null => {
+  const t = text.trim()
+  if (/^\d+(\.\d+)?$/.test(t)) return Math.round(Number(t) * 60)
+  return parseDuration(t)
+}
+// 90 → "1.5", 25 → "0.42"
+export const formatHours = (minutes: number) => String(Math.round((minutes / 60) * 100) / 100)
+// A real calendar day, written YYYY-MM-DD.
+export const isDate = (text: string) => {
+  const found = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text.trim())
+  if (!found) return false
+  const d = new Date(Number(found[1]), Number(found[2]) - 1, Number(found[3]))
+  return d.getMonth() === Number(found[2]) - 1 && d.getDate() === Number(found[3])
+}
+const dayOf = (date: string) => {
+  const [y, m, d] = date.split('-').map(Number)
+  return new Date(y ?? 0, (m ?? 1) - 1, d ?? 1)
+}
+// "2026-12-03" moved by a number of days, as YYYY-MM-DD.
+export const shiftDate = (date: string, days: number) => {
+  const d = dayOf(date)
+  d.setDate(d.getDate() + days)
+  return localDate(d.getTime())
+}
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+// "2026-12-03" → "Wed 3 Dec"
+export const dayLabel = (date: string) => {
+  const d = dayOf(date)
+  return `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`
+}
+// How far a day is from today: "Today", "Yesterday", "3 days ago".
+export const daysAgo = (date: string, today: string) => {
+  const n = Math.round((dayOf(today).getTime() - dayOf(date).getTime()) / (24 * 60 * MINUTE))
+  return n === 0 ? 'Today' : n === 1 ? 'Yesterday' : n > 1 ? `${n} days ago` : `In ${-n} day${n === -1 ? '' : 's'}`
+}
 export const isoDuration = (minutes: number) => `PT${Math.floor(minutes / 60)}H${minutes % 60}M`
 
 export const startOfDay = (now: number) => {
@@ -107,7 +145,7 @@ export const startOfWeek = (now: number) => {
   d.setDate(d.getDate() - ((d.getDay() + 6) % 7))
   return d.getTime()
 }
-const localDate = (ms: number) => {
+export const localDate = (ms: number) => {
   const d = new Date(ms)
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
@@ -365,14 +403,21 @@ async function loadActivities($: EngineInterface, item: WorkItem): Promise<Activ
 }
 
 // Books time on a work package in OpenProject.
-async function bookTime($: EngineInterface, item: WorkItem, minutes: number, activityId: string | null) {
+async function bookTime(
+  $: EngineInterface,
+  item: WorkItem,
+  minutes: number,
+  activityId: string | null,
+  spentOn: string,
+  comment: string,
+) {
   const config = await readOpConfig($)
   if (!config) return false
   try {
     await op($, config, '/api/v3/time_entries', 'POST', {
       hours: isoDuration(minutes),
-      spentOn: localDate(await $.clock.now()),
-      comment: { raw: '' },
+      spentOn,
+      comment: { raw: comment },
       _links: {
         workPackage: { href: `/api/v3/work_packages/${item.id}` },
         ...(activityId ? { activity: { href: `/api/v3/time_entries/activities/${activityId}` } } : {}),
@@ -496,7 +541,9 @@ export async function commitEstimate($: EngineInterface, folder: string | null, 
 async function openForm($: EngineInterface, key: string, minutes: number | null, reason: string) {
   const data = await read($, opData)
   const item = key.startsWith('wp:') ? data.items.find(i => keyOf(i) === key) : undefined
-  await update($, logForm, () => ({ key, minutes, reason, activities: [], activityId: null }))
+  const date = localDate(await $.clock.now())
+  const hours = minutes === null ? '' : formatHours(minutes)
+  await update($, logForm, () => ({ key, minutes, reason, activities: [], activityId: null, hours, date, comment: '' }))
   if (!item) return
   try {
     const activities = await loadActivities($, item)
@@ -517,19 +564,41 @@ async function openLog($: EngineInterface, key: string, folder: string | null) {
   }
   await openForm($, key, null, 'Estimating…')
   const estimate = await estimateFromGit($, key, folder)
-  await update($, logForm, form => (form?.key === key ? { ...form, ...estimate } : form))
+  // The estimate fills the Hours field unless you have typed in it already.
+  await update($, logForm, form =>
+    form?.key === key
+      ? { ...form, ...estimate, hours: form.hours || (estimate.minutes === null ? '' : formatHours(estimate.minutes)) }
+      : form,
+  )
 }
 
-async function logTime($: EngineInterface, key: string, minutes: number) {
+// Books what the open form holds: its hours, on its date, with its activity and comment.
+async function logTime($: EngineInterface, key: string) {
   const form = await read($, logForm)
+  if (form?.key !== key) return
+  const minutes = parseHours(form.hours ?? '')
+  if (minutes === null || minutes <= 0) {
+    $.ui.toast('Enter the hours, like 1.5 (or 1h 30m).')
+    return
+  }
+  const now = await $.clock.now()
+  const today = localDate(now)
+  const date = (form.date ?? '').trim() || today
+  if (!isDate(date)) {
+    $.ui.toast('Enter the date as YYYY-MM-DD.')
+    return
+  }
+  const comment = (form.comment ?? '').trim()
   const data = await read($, opData)
   const item = key.startsWith('wp:') ? data.items.find(i => keyOf(i) === key) : undefined
-  const booked = item ? await bookTime($, item, minutes, form?.activityId ?? null) : false
+  const booked = item ? await bookTime($, item, minutes, form.activityId, date, comment) : false
   if (item && !booked) return
-  const at = await $.clock.now()
+  // Time booked on another day counts towards that day's totals.
+  const at = date === today ? now : new Date(`${date}T12:00:00`).getTime()
   await save($, l => ({ ...l, entries: [...l.entries, { key, minutes, at, booked }] }))
   await update($, logForm, () => null)
-  $.ui.toast(item ? `Booked ${formatMinutes(minutes)} on #${item.id} in OpenProject.` : `Logged ${formatMinutes(minutes)}.`)
+  const day = date === today ? '' : ` on ${date}`
+  $.ui.toast(item ? `Booked ${formatMinutes(minutes)} on #${item.id}${day} in OpenProject.` : `Logged ${formatMinutes(minutes)}${day}.`)
 }
 
 async function addLocalTask($: EngineInterface, projectId: string, title: string, createdBy: 'you' | 'claude') {
@@ -899,51 +968,157 @@ export const registerWorklog = (on: On) => {
     const items = data.items.filter(i => i.projectId === project.id && (!mineOnly || i.isMine))
     const local = log.local.filter(t => t.projectId === project.id)
 
-    const timeForm = (key: string, label: string) =>
-      form?.key === key && (
-        <Box flexDirection="column" gap={1} borderStyle="round" borderDimColor paddingX={1}>
-          <Text dimColor>{form.reason}</Text>
-          <Input
-            key={`time:${key}`}
-            label="Time"
-            placeholder="1h 20m, 90m or 1:30"
-            value={form.minutes === null ? '' : formatMinutes(form.minutes)}
-            submitLabel={key.startsWith('wp:') ? 'book' : 'log'}
-            autoFocus
-            onSubmit={async value => {
-              const minutes = parseDuration(value)
-              if (minutes === null || minutes <= 0) {
-                $.ui.toast('Enter a time like 1h 20m, 90m or 1:30.')
-                return
-              }
-              await logTime($, key, minutes)
-            }}
-          />
-          {form.activities.length > 0 && (
-            <Select
-              key={`activity:${key}`}
-              label="Activity"
-              value={form.activityId ?? ''}
-              options={form.activities.map(a => ({ value: a.id, label: a.name }))}
-              onSelect={value => update($, logForm, f => (f ? { ...f, activityId: value } : f))}
-            />
-          )}
-          <Box flexDirection="row" gap={1}>
+    // The time form: the day (stepped a day at a time, never past today),
+    // the hours, the activity and a comment, and a line saying the whole
+    // booking back. Minimized, it is one line with a Book button.
+    const timeForm = (key: string, label: string) => {
+      if (form?.key !== key) return false
+      const isWp = key.startsWith('wp:')
+      const today = localDate(now)
+      const date = form.date && isDate(form.date) ? form.date : today
+      const setField = (field: 'hours' | 'date' | 'comment', value: string) =>
+        update($, logForm, f => (f?.key === key ? { ...f, [field]: value } : f))
+      // The last field's own button books (Comment on a work package, Hours on
+      // a task of your own), so the form has one submit; Hours on a work
+      // package only keeps its text.
+      const submitAndLog = (field: 'hours' | 'comment') => async (value: string) => {
+        await setField(field, value)
+        await logTime($, key)
+      }
+      const minutes = parseHours(form.hours ?? '')
+      const activity = form.activities.find(a => a.id === form.activityId)
+      const caption = (text: string) => (
+        <Text dimColor size="caption" weight="semibold">
+          {text}
+        </Text>
+      )
+      const summary = [
+        minutes !== null && minutes > 0 ? formatMinutes(minutes) : null,
+        date === today ? 'today' : dayLabel(date),
+        activity?.name ?? null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      const bookButton =
+        minutes !== null && minutes > 0 ? (
+          <Button key={`book:${key}`} variant="primary" onPress={() => logTime($, key)}>
+            {`${isWp ? 'Book' : 'Log'} ${summary}${label}`}
+          </Button>
+        ) : null
+      const cancel = (
+        <Button key={`cancel:${key}`} plain dimColor onPress={() => update($, logForm, () => null)}>
+          Cancel
+        </Button>
+      )
+      const toggle = (
+        <Button
+          key={`form-size:${key}`}
+          plain
+          onPress={() => update($, logForm, f => (f?.key === key ? { ...f, minimized: !f.minimized } : f))}
+        >
+          {form.minimized ? 'Expand' : 'Minimize'}
+        </Button>
+      )
+      if (form.minimized) {
+        return (
+          <Box flexDirection="row" alignItems="center" gap={1} borderStyle="round" borderDimColor paddingX={1}>
+            {bookButton}
+            <Box flexGrow={1} />
+            {toggle}
+            {cancel}
+          </Box>
+        )
+      }
+      return (
+        <Box flexDirection="column" gap={1} borderStyle="round" borderDimColor paddingX={1} paddingY={1}>
+          <Box flexDirection="row" alignItems="center" gap={1}>
+            <Text weight="semibold">{isWp ? 'Book time' : 'Log time'}</Text>
+            {/* Where the hours came from, when they came from a timer or commits. */}
             {form.minutes !== null && (
-              <Button
-                key={`book:${key}`}
-                variant="primary"
-                onPress={() => (form.minutes === null ? undefined : logTime($, key, form.minutes))}
-              >
-                {`${key.startsWith('wp:') ? 'Book' : 'Log'} ${formatMinutes(form.minutes)}${label}`}
-              </Button>
+              <Text dimColor size="caption" italic wrap="truncate-end">
+                {form.reason}
+              </Text>
             )}
-            <Button key={`cancel:${key}`} plain dimColor onPress={() => update($, logForm, () => null)}>
-              Cancel
-            </Button>
+            <Box flexGrow={1} />
+            {toggle}
+          </Box>
+
+          <Box flexDirection="column">
+            {caption('Day')}
+            <Box flexDirection="row" alignItems="center" gap={1}>
+              <Button key={`date-prev:${key}`} onPress={() => setField('date', shiftDate(date, -1))}>
+                −
+              </Button>
+              <Text size="heading" weight="semibold" tabular>
+                {dayLabel(date)}
+              </Text>
+              {date < today ? (
+                <Button key={`date-next:${key}`} onPress={() => setField('date', shiftDate(date, 1))}>
+                  +
+                </Button>
+              ) : (
+                <Text dimColor> + </Text>
+              )}
+              <Text dimColor>{daysAgo(date, today)}</Text>
+              {date !== today && (
+                <Button key={`date-today:${key}`} plain onPress={() => setField('date', today)}>
+                  Back to today
+                </Button>
+              )}
+            </Box>
+          </Box>
+
+          <Box flexDirection="row" gap={2} flexWrap="wrap">
+            <Box flexDirection="column">
+              {caption('Hours')}
+              <Input
+                key={`time:${key}`}
+                placeholder="1.5 or 1h 30m"
+                value={form.hours ?? ''}
+                submitLabel={isWp ? 'done' : 'log'}
+                autoFocus
+                onInput={value => setField('hours', value)}
+                onSubmit={isWp ? value => setField('hours', value) : submitAndLog('hours')}
+              />
+            </Box>
+            {form.activities.length > 0 && (
+              <Box flexDirection="column" flexGrow={1}>
+                {caption('Activity')}
+                <Select
+                  key={`activity:${key}`}
+                  value={form.activityId ?? ''}
+                  options={form.activities.map(a => ({ value: a.id, label: a.name }))}
+                  onSelect={value => update($, logForm, f => (f?.key === key ? { ...f, activityId: value } : f))}
+                />
+              </Box>
+            )}
+          </Box>
+
+          {isWp && (
+            <Box flexDirection="column">
+              {caption('Comment')}
+              <Input
+                key={`comment:${key}`}
+                placeholder="What you worked on"
+                rows={3}
+                value={form.comment ?? ''}
+                submitLabel="book"
+                onInput={value => setField('comment', value)}
+                onSubmit={submitAndLog('comment')}
+              />
+            </Box>
+          )}
+
+          <Box flexDirection="row" alignItems="center" gap={1}>
+            {minutes !== null && minutes > 0 && (
+              <Text dimColor size="caption">{`${isWp ? 'Books' : 'Logs'} ${summary}${label}`}</Text>
+            )}
+            <Box flexGrow={1} />
+            {cancel}
           </Box>
         </Box>
       )
+    }
 
     const laneIndex = (lane: Lane) => LANES.findIndex(l => l.id === lane)
 

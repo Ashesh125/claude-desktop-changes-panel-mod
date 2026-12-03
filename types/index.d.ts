@@ -102,6 +102,13 @@ export type LogForm = {
   reason: string
   activities: Activity[]
   activityId: string | null
+  // What the fields hold as typed: hours ("1.5"), the day it is booked on
+  // (YYYY-MM-DD, today by default) and a comment. Absent on older forms.
+  hours?: string
+  date?: string
+  comment?: string
+  // Folded to one line: the booking's summary and its button.
+  minimized?: boolean
 } | null
 export type OpStatus = { state: 'off' | 'ok' | 'error' | 'syncing'; message: string; syncedAt: number | null }
 export type Running = { label: string; startedAt: number } | null
